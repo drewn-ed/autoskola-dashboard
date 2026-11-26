@@ -42,7 +42,7 @@ function Menu() {
   ];
   return (
     <>
-      <PageHeader title="Procvičování" description={`Kolo má ${SESSION} otázek a po každé odpovědi hned vidíš, jestli byla správně. Odpovídat můžeš klávesami A, B, C.`} />
+      <PageHeader title="Procvičování" description={`Kolo má ${SESSION} otázek, neviděné otázky jdou bez konce, dokud nepřestaneš. Po každé odpovědi hned vidíš, jestli byla správně. Odpovídat můžeš klávesami 1, 2, 3.`} />
       <div className="grid gap-4 sm:grid-cols-3">
         {modes.map((m) => (
           <a key={m.href} href={m.href} className="group pressable-soft rounded-xl outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
@@ -106,16 +106,20 @@ function Menu() {
 }
 
 function Session({ mode }: { mode: string }) {
-  const { bank, stats, areaName, refresh, flags, toggleFlag } = useData();
+  const { bank, stats, counts, areaName, refresh, flags, toggleFlag } = useData();
   const isReview = mode === 'chyby';
+  // Neviděné otázky nemají pevné kolo: další dávka se přidá, když dojde ta stávající
+  const endless = mode === 'nove';
   const isUnclear = mode === 'nerozumim';
   const title = isReview ? 'Chybovník' : isUnclear ? 'Nerozumím' : mode === 'nove' ? 'Neviděné otázky' : mode === 'vse' ? 'Mix všech okruhů' : areaName(mode);
 
+  const unseen = (skip: Set<number> = new Set()) =>
+    shuffle(bank.questions.filter((q) => statusOf(stats.get(q.id)) === 'unseen' && !skip.has(q.id))).slice(0, SESSION);
   const pick = () => {
     // Vybrat nejdůležitější chyby, ale v náhodném pořadí, aby se neopakovaly pořád stejně za sebou
     if (isReview) return shuffle(pickWrong(bank.questions, stats, SESSION));
     if (isUnclear) return shuffle(bank.questions.filter((q) => flags.has(q.id))).slice(0, SESSION);
-    if (mode === 'nove') return shuffle(bank.questions.filter((q) => statusOf(stats.get(q.id)) === 'unseen')).slice(0, SESSION);
+    if (endless) return unseen();
     if (mode === 'vse') return pickPractice(bank.questions, stats, SESSION);
     return pickPractice(bank.questions.filter((q) => q.area === mode), stats, SESSION);
   };
@@ -124,11 +128,14 @@ function Session({ mode }: { mode: string }) {
   const [idx, setIdx] = useState(0);
   const [selected, setSelected] = useState<number | null>(null);
   const [results, setResults] = useState<boolean[]>([]);
+  const [finished, setFinished] = useState(false);
+  // Kolik neviděných otázek bylo na začátku (pro ukazatel postupu v nekonečném režimu)
+  const [pool, setPool] = useState(counts.unseen);
   // řada správných odpovědí po této odpovědi (statistiky se ze serveru obnovují asynchronně)
   const [streakAfter, setStreakAfter] = useState(0);
   const shownAt = useRef(Date.now());
   const q = questions[idx];
-  const done = idx >= questions.length;
+  const done = finished || idx >= questions.length;
 
   const answer = (answerId: number) => {
     if (selected != null || !q) return;
@@ -141,6 +148,11 @@ function Session({ mode }: { mode: string }) {
   };
   const next = () => {
     if (selected == null) return;
+    // Statistiky se obnovují se zpožděním, proto se vynechají i otázky z tohohle sezení
+    if (endless && idx === questions.length - 1) {
+      const more = unseen(new Set(questions.map((x) => x.id)));
+      if (more.length) setQuestions((qs) => [...qs, ...more]);
+    }
     setSelected(null);
     setIdx((i) => i + 1);
     shownAt.current = Date.now();
@@ -150,6 +162,8 @@ function Session({ mode }: { mode: string }) {
     setIdx(0);
     setSelected(null);
     setResults([]);
+    setFinished(false);
+    setPool(counts.unseen);
     shownAt.current = Date.now();
   };
 
@@ -204,12 +218,12 @@ function Session({ mode }: { mode: string }) {
         <motion.div initial={{ opacity: 0, transform: 'scale(0.97)' }} animate={{ opacity: 1, transform: 'scale(1)' }} transition={{ type: 'spring', duration: 0.45, bounce: 0.2 }}>
           <Card className="mx-auto w-full max-w-xl items-center py-10 text-center">
             <CardContent className="flex flex-col items-center gap-2">
-              <span className="text-sm text-muted-foreground">Kolo dokončeno</span>
+              <span className="text-sm text-muted-foreground">{endless ? 'Procvičování ukončeno' : 'Kolo dokončeno'}</span>
               <span className="num text-5xl font-medium tracking-tight"><CountUp value={ok} duration={0.6} /> <span className="text-2xl text-muted-foreground">/ {results.length}</span></span>
               <span className="num text-sm text-muted-foreground">{pct} % správně{missed > 0 && ` · ${missed} ${missed === 1 ? 'chyba je' : missed < 5 ? 'chyby jsou' : 'chyb je'} v chybovníku`}</span>
               <div className="mt-6 flex flex-wrap justify-center gap-2">
                 <Button variant="outline" asChild><a href="#/procvicovani">Zpět na výběr</a></Button>
-                <Button onClick={restart}>Další kolo<ArrowRightIcon data-icon="inline-end" /></Button>
+                <Button onClick={restart}>{endless ? 'Pokračovat' : 'Další kolo'}<ArrowRightIcon data-icon="inline-end" /></Button>
               </div>
             </CardContent>
           </Card>
@@ -233,8 +247,18 @@ function Session({ mode }: { mode: string }) {
         }
       />
       <div className="flex items-center gap-3">
-        <Progress value={(results.length / questions.length) * 100} className="h-1.5" aria-label="Postup v kole" />
-        <span className="num shrink-0 text-sm text-muted-foreground">{idx + 1} / {questions.length}</span>
+        {endless ? (
+          <>
+            <Progress value={pool ? (results.length / pool) * 100 : 0} className="h-1.5" aria-label="Postup v neviděných otázkách" />
+            <span className="num shrink-0 text-sm text-muted-foreground">zbývá {Math.max(pool - results.length, 0)}</span>
+            <Button size="sm" variant="ghost" className="-mr-2 shrink-0" onClick={() => setFinished(true)} disabled={!results.length}>Ukončit</Button>
+          </>
+        ) : (
+          <>
+            <Progress value={(results.length / questions.length) * 100} className="h-1.5" aria-label="Postup v kole" />
+            <span className="num shrink-0 text-sm text-muted-foreground">{idx + 1} / {questions.length}</span>
+          </>
+        )}
       </div>
 
       <AnimatePresence mode="wait">
@@ -269,7 +293,7 @@ function Session({ mode }: { mode: string }) {
                         : isReview ? 'Řada správných odpovědí začíná znovu.' : 'Otázka šla do chybovníku.'}
                     </span>
                     <Button size="sm" onClick={next} autoFocus>
-                      {idx === questions.length - 1 ? 'Dokončit kolo' : 'Další otázka'}
+                      {idx === questions.length - 1 && !(endless && pool - results.length > 0) ? 'Dokončit kolo' : 'Další otázka'}
                       <Kbd className="ml-1 hidden bg-primary-foreground/15 text-primary-foreground md:inline-flex">Enter</Kbd>
                     </Button>
                   </motion.div>
